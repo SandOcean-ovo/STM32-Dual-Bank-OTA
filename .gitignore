@@ -1,0 +1,37 @@
+# Keil MDK-ARM
+*.o
+*.d
+*.crf
+*.htm
+*.dep
+*.map
+*.lst
+*.bak
+*.uvguix.*
+*.uvoptx
+*.jlink
+*.iex
+*.ini
+DebugConfig/
+Listings/
+Objects/
+*.hex
+*.bin
+*.axf
+*.build_log.htm
+
+# STM32CubeMX
+.mxproject
+*.ioc.bak
+
+# VSCode (if used)
+.vscode/
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
