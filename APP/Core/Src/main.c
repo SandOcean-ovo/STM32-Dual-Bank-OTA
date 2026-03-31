@@ -20,6 +20,7 @@
 #include "main.h"
 #include "crc.h"
 #include "dma.h"
+#include "iwdg.h"
 #include "usart.h"
 #include "gpio.h"
 
@@ -59,8 +60,8 @@ volatile uint8_t crc_ready = 0;
 
 uint32_t target_slot_addr;
 uint32_t slot_addr;
-static uint32_t blink_time = 100;
-
+uint32_t blink_time = 100;
+uint32_t feed_time = 1500;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -152,11 +153,6 @@ void JumpToApp(uint32_t slot_addr)
     pc();
 }
 
-static __asm uint32_t get_pc(void) {
-    MOV R0, PC
-    BX LR
-}
-
 /* USER CODE END 0 */
 
 /**
@@ -168,7 +164,7 @@ int main(void)
 
   /* USER CODE BEGIN 1 */
 
-    uint32_t current_pc = get_pc();
+    uint32_t current_pc = __current_pc();
     uint32_t current_slot;
 
     // 根据PC值判断当前运行在哪个Slot
@@ -188,6 +184,8 @@ int main(void)
     }
 
     SCB->VTOR = current_slot;
+
+    __enable_irq();
 
   /* USER CODE END 1 */
 
@@ -212,23 +210,33 @@ int main(void)
   MX_DMA_Init();
   MX_USART1_UART_Init();
   MX_CRC_Init();
-  __enable_irq();
+  MX_IWDG_Init();
+  
   /* USER CODE BEGIN 2 */
+
+  HAL_IWDG_Refresh(&hiwdg);
   HAL_UARTEx_ReceiveToIdle_DMA(&huart1, rx_buffer, DMA_RX_BUFFER_SIZE);
   __HAL_DMA_DISABLE_IT(huart1.hdmarx, DMA_IT_HT);
-// #ifdef SLOT_A_BUILD  
-//   UART_Printf("Now Running on addr:0x%08X\r\n", APP_A);
-// #elif defined SLOT_B_BUILD
-//   UART_Printf("Now Running on addr:0x%08X\r\n", APP_B);
-// #endif
-// 	uint32_t a = get_pc();
-//   UART_Printf("0x%08X", a);
+
+  /* 到这里所有外设都初始化成功了，且成功打开了串口中断和DMA，我们就当做自检成功 */
+  Metadata_t metadata;
+  void *addr = (uint8_t *)METADATA_ADDR;
+  
+  Metadata_t *p_metadata = (Metadata_t *)addr;
+  metadata = *p_metadata;
+
+  metadata.update_state = STATE_CONFIRMED;
+  Update_Metadata(&metadata);
+
+
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  static uint32_t last_time;
-  last_time = HAL_GetTick();
+  static uint32_t last_blink_time, last_feed_time;
+  last_blink_time = HAL_GetTick();
+  last_feed_time = HAL_GetTick();
   while (1)
   {
     /* USER CODE END WHILE */
@@ -285,10 +293,16 @@ int main(void)
 
     }
 
-	if(HAL_GetTick() - last_time >= blink_time)
+	if(HAL_GetTick() - last_blink_time >= blink_time)
     {
-        last_time = HAL_GetTick();
+        last_blink_time = HAL_GetTick();
         HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+    }
+
+    if(HAL_GetTick() - last_feed_time >= feed_time)
+    {
+        last_feed_time = HAL_GetTick();
+        HAL_IWDG_Refresh(&hiwdg);
     }
 	
   }
@@ -307,9 +321,10 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI|RCC_OSCILLATORTYPE_LSI;
   RCC_OscInitStruct.HSIState = RCC_HSI_ON;
   RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.LSIState = RCC_LSI_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {

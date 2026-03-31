@@ -7,9 +7,10 @@
 #define METADATA_ADDR 0x0801F000
 
 typedef enum {
-    STATE_IDLE = 0,
-    STATE_PENDING,
-    STATE_CONFIRMED,
+    STATE_IDLE = 0,   // 元数据初始化或回滚完成
+    STATE_PENDING,    // 更新数据接收完毕，开始试运行
+    STATE_CONFIRMED,  // APP自检成功
+    STATE_TESTRUN,    // 更新后试运行，随时可能回滚
 } State_t;
 
 typedef struct

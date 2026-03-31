@@ -19,6 +19,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "crc.h"
+#include "iwdg.h"
 #include "usart.h"
 #include "gpio.h"
 
@@ -75,6 +76,7 @@ void JumpToApp(uint32_t slot_addr)
     SysTick->CTRL &= ~(1UL); // 关闭SysTick的使能
     SysTick->VAL = 0;
     HAL_RCC_DeInit();
+    HAL_IWDG_Refresh(&hiwdg);
 
     /* 第二步：设置MSP */
     uint32_t msp = *(uint32_t *)(slot_addr); 
@@ -143,6 +145,7 @@ int main(void)
   MX_GPIO_Init();
   MX_USART1_UART_Init();
   MX_CRC_Init();
+  MX_IWDG_Init();
   /* USER CODE BEGIN 2 */
   // JumpToApp();
   /* 读取元数据 */
@@ -151,7 +154,6 @@ int main(void)
   
   Metadata_t *p_metadata = (Metadata_t *)addr;
   metadata = *p_metadata;
-  UART_Printf("metadata.active_slot = %d, metadata.update_state = %d\r\n", metadata.active_slot, metadata.update_state);
 
   if(metadata.magic_word != MAGIC_WORD)
   {
@@ -161,9 +163,11 @@ int main(void)
     Update_Metadata(&metadata);
   }
 
-  uint32_t jump_target;
+  uint32_t jump_target = APP_A;
   uint32_t slot;
   uint32_t slot_addr;
+
+  HAL_IWDG_Refresh(&hiwdg);
 
   switch (metadata.update_state)
   {
@@ -190,7 +194,8 @@ int main(void)
     if(CRC_Calculate(slot_addr, metadata.firmware_size) == metadata.crc_value)
     {
         metadata.active_slot = slot;
-        metadata.update_state = STATE_CONFIRMED;
+        /* 留给APP确认，这里改成试运行 */
+        metadata.update_state = STATE_TESTRUN;
         Update_Metadata(&metadata);
         jump_target = slot_addr;
     }
@@ -200,13 +205,33 @@ int main(void)
         Update_Metadata(&metadata);
         jump_target = metadata.active_slot == 0? APP_A : APP_B;
     }
+
+    break;
+
+  case STATE_TESTRUN:
+    /* 程序自检失败，回滚 */
+    if(metadata.active_slot == 0)
+    {
+        slot = 1;
+        slot_addr = APP_B;
+    }
+    else
+    {
+        slot = 0;
+        slot_addr = APP_A;
+    }
+    metadata.active_slot = slot;
+    metadata.update_state = STATE_IDLE;
+    Update_Metadata(&metadata);
+    jump_target = slot_addr;
+
+    break;
   
   default:
     break;
   }
 
-  UART_Printf("About to jump to 0x%08X", jump_target);
-  HAL_Delay(200);
+
   JumpToApp(jump_target);
   /* USER CODE END 2 */
 
@@ -234,10 +259,11 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_LSI|RCC_OSCILLATORTYPE_HSE;
   RCC_OscInitStruct.HSEState = RCC_HSE_ON;
   RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
   RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.LSIState = RCC_LSI_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
   RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL9;
