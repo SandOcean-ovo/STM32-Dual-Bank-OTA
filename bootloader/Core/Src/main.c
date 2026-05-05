@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "can.h"
 #include "crc.h"
 #include "iwdg.h"
 #include "usart.h"
@@ -28,7 +29,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include "boot_config.h"
 #include "metadata.h"
+#include "transport_can.h"
+#include "transport_uart.h"
+#include "uds_server.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -38,8 +43,9 @@ typedef void(* Jump)(void);
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define APP_A 0x08004000
-#define APP_B 0x08011800
+#define BOOTLOADER_UDS_WINDOW_MS 1000U
+#define APP_SLOT_ADDR(slot) (((slot) == 0U) ? APP_SLOT_A_ADDR : APP_SLOT_B_ADDR)
+#define APP_SLOT_OTHER(slot) (((slot) == 0U) ? 1U : 0U)
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -67,6 +73,8 @@ void JumpToApp(uint32_t slot_addr)
     /* 第一步：防爆处理 */
     __disable_irq(); // 关闭全局中断
     HAL_UART_DeInit(&huart1);
+    HAL_CAN_Stop(&hcan);
+    HAL_CAN_DeInit(&hcan);
     for(int i = 0; i < 8; i++) // STM32 最多支持 240 个外部中断，分 8 个寄存器
     {
         NVIC->ICER[i] = 0xFFFFFFFF; // 禁用所有中断
@@ -82,6 +90,7 @@ void JumpToApp(uint32_t slot_addr)
     uint32_t msp = *(uint32_t *)(slot_addr); 
     if ((msp & 0x2FFE0000) != 0x20000000) return; // 选择这个掩码的原因是STM32最大RAM通常不超过1MB，这句等价于app_sp >= 0x20000000 && app_sp <= 0x200FFFFF
     __set_MSP(msp); // 设置MSP值为我们的APP地址
+    SCB->VTOR = slot_addr;
     __DSB();
     __ISB(); // 内存屏障
  
@@ -97,6 +106,62 @@ uint32_t CRC_Calculate(uint32_t start_addr, uint32_t buffer_length)
     return HAL_CRC_Calculate(&hcrc, (uint32_t *)start_addr, word_length);
 }
 
+uint8_t Boot_IsImageLinkedForSlot(uint32_t slot_addr)
+{
+    uint32_t msp = *(uint32_t *)slot_addr;
+    uint32_t reset_vector = (*(uint32_t *)(slot_addr + 4U)) & 0xFFFFFFFEU;
+
+    if((slot_addr != APP_SLOT_A_ADDR) && (slot_addr != APP_SLOT_B_ADDR))
+    {
+        return 0U;
+    }
+
+    if((msp & 0x2FFE0000U) != 0x20000000U)
+    {
+        return 0U;
+    }
+
+    if((reset_vector < slot_addr) || (reset_vector >= (slot_addr + APP_SLOT_SIZE)))
+    {
+        return 0U;
+    }
+
+    return 1U;
+}
+
+void Boot_MetadataSettleDelay(void)
+{
+    HAL_IWDG_Refresh(&hiwdg);
+    HAL_Delay(BOOT_METADATA_SETTLE_MS);
+    HAL_IWDG_Refresh(&hiwdg);
+}
+
+uint8_t Boot_UpdateMetadataChecked(Metadata_t *metadata, uint16_t expected_state, uint16_t expected_candidate_slot)
+{
+    Metadata_t verify_metadata;
+
+    if(Update_Metadata(metadata) == 0U)
+    {
+        return 0U;
+    }
+
+    Boot_MetadataSettleDelay();
+
+    if(Metadata_Read(&verify_metadata) == 0U)
+    {
+        return 0U;
+    }
+
+    if((verify_metadata.update_state != expected_state) ||
+       (verify_metadata.candidate_slot != expected_candidate_slot))
+    {
+        return 0U;
+    }
+
+    *metadata = verify_metadata;
+    return 1U;
+}
+
 void UART_Printf(const char *format, ...)
 {
     char tx_buffer[128]; // 定义发送缓冲区，可根据实际需求调整大小
@@ -109,6 +174,38 @@ void UART_Printf(const char *format, ...)
     if(len > 0)
     {
         HAL_UART_Transmit(&huart1, (uint8_t*)tx_buffer, len, HAL_MAX_DELAY);
+    }
+}
+
+void Bootloader_RunUdsWindow(uint32_t timeout_ms)
+{
+    uint32_t start_time = HAL_GetTick();
+    const transport_ops_t *uart_transport = 0;
+    const transport_ops_t *can_transport = 0;
+
+#if (BOOT_ENABLE_UART_TRANSPORT != 0U)
+    UDS_Server_InitUart(&huart1);
+    uart_transport = Transport_UART_GetOps();
+#else
+    UDS_Server_Init(0);
+#endif
+
+#if (BOOT_ENABLE_CAN_TRANSPORT != 0U)
+    if(Transport_CAN_Init(&hcan) == HAL_OK)
+    {
+        can_transport = Transport_CAN_GetOps();
+    }
+#endif
+
+    while(((HAL_GetTick() - start_time) < timeout_ms) || (UDS_Server_ShouldStayInBootloader() != 0U))
+    {
+#if (BOOT_ENABLE_UART_TRANSPORT != 0U)
+        (void)UDS_Server_PollTransport(uart_transport);
+#endif
+#if (BOOT_ENABLE_CAN_TRANSPORT != 0U)
+        (void)UDS_Server_PollTransport(can_transport);
+#endif
+        HAL_IWDG_Refresh(&hiwdg);
     }
 }
 
@@ -146,25 +243,30 @@ int main(void)
   MX_USART1_UART_Init();
   MX_CRC_Init();
   MX_IWDG_Init();
+  MX_CAN_Init();
   /* USER CODE BEGIN 2 */
   // JumpToApp();
+  Bootloader_RunUdsWindow(BOOTLOADER_UDS_WINDOW_MS);
   /* 读取元数据 */
   Metadata_t metadata;
-  void *addr = (uint8_t *)METADATA_ADDR;
-  
-  Metadata_t *p_metadata = (Metadata_t *)addr;
-  metadata = *p_metadata;
-
-  if(metadata.magic_word != MAGIC_WORD)
+  if(Metadata_Read(&metadata) == 0U)
   {
     metadata.magic_word = MAGIC_WORD;
     metadata.active_slot = 0;
     metadata.update_state = STATE_IDLE;
+    metadata.firmware_size = 0;
+    metadata.crc_value = 0;
+    metadata.candidate_slot = 0;
+    metadata.boot_attempts = 0;
+    metadata.max_boot_attempts = METADATA_MAX_BOOT_ATTEMPTS;
+    metadata.reserved = 0;
+    metadata.sequence = 0;
+    metadata.record_crc = 0;
     Update_Metadata(&metadata);
   }
 
-  uint32_t jump_target = APP_A;
-  uint32_t slot;
+  uint32_t jump_target = APP_SLOT_A_ADDR;
+  uint16_t slot;
   uint32_t slot_addr;
 
   HAL_IWDG_Refresh(&hiwdg);
@@ -174,56 +276,75 @@ int main(void)
   case STATE_IDLE:
   case STATE_CONFIRMED:
     if(metadata.active_slot == 0)
-        jump_target = APP_A;
+        jump_target = APP_SLOT_A_ADDR;
     else
-        jump_target = APP_B;
+        jump_target = APP_SLOT_B_ADDR;
     break;
 
   case STATE_PENDING:
 
-    if(metadata.active_slot == 0)
+    slot = metadata.candidate_slot;
+    slot_addr = APP_SLOT_ADDR(slot);
+    if((Boot_IsImageLinkedForSlot(slot_addr) != 0U) &&
+       (CRC_Calculate(slot_addr, metadata.firmware_size) == metadata.crc_value))
     {
-        slot = 1;
-        slot_addr = APP_B;
-    }
-    else
-    {
-        slot = 0;
-        slot_addr = APP_A;
-    }
-    if(CRC_Calculate(slot_addr, metadata.firmware_size) == metadata.crc_value)
-    {
-        metadata.active_slot = slot;
         /* 留给APP确认，这里改成试运行 */
         metadata.update_state = STATE_TESTRUN;
-        Update_Metadata(&metadata);
-        jump_target = slot_addr;
+        metadata.boot_attempts = 1U;
+        if(Boot_UpdateMetadataChecked(&metadata, STATE_TESTRUN, slot) != 0U)
+        {
+            jump_target = slot_addr;
+        }
+        else
+        {
+            jump_target = APP_SLOT_ADDR(metadata.active_slot);
+        }
     }
     else
     {
         metadata.update_state = STATE_IDLE;
-        Update_Metadata(&metadata);
-        jump_target = metadata.active_slot == 0? APP_A : APP_B;
+        (void)Boot_UpdateMetadataChecked(&metadata, STATE_IDLE, metadata.candidate_slot);
+        jump_target = APP_SLOT_ADDR(metadata.active_slot);
     }
 
     break;
 
   case STATE_TESTRUN:
     /* 程序自检失败，回滚 */
-    if(metadata.active_slot == 0)
+    slot = metadata.candidate_slot;
+    slot_addr = APP_SLOT_ADDR(slot);
+    if(Boot_IsImageLinkedForSlot(slot_addr) == 0U)
     {
-        slot = 1;
-        slot_addr = APP_B;
+        metadata.candidate_slot = metadata.active_slot;
+        metadata.update_state = STATE_IDLE;
+        metadata.firmware_size = 0U;
+        metadata.crc_value = 0U;
+        metadata.boot_attempts = 0U;
+        (void)Boot_UpdateMetadataChecked(&metadata, STATE_IDLE, metadata.candidate_slot);
+        jump_target = APP_SLOT_ADDR(metadata.active_slot);
+    }
+    else if(metadata.boot_attempts < metadata.max_boot_attempts)
+    {
+        metadata.boot_attempts += 1U;
+        if(Boot_UpdateMetadataChecked(&metadata, STATE_TESTRUN, slot) != 0U)
+        {
+            jump_target = slot_addr;
+        }
+        else
+        {
+            jump_target = APP_SLOT_ADDR(metadata.active_slot);
+        }
     }
     else
     {
-        slot = 0;
-        slot_addr = APP_A;
+        metadata.candidate_slot = metadata.active_slot;
+        metadata.update_state = STATE_IDLE;
+        metadata.firmware_size = 0U;
+        metadata.crc_value = 0U;
+        metadata.boot_attempts = 0U;
+        (void)Boot_UpdateMetadataChecked(&metadata, STATE_IDLE, metadata.candidate_slot);
+        jump_target = APP_SLOT_ADDR(metadata.active_slot);
     }
-    metadata.active_slot = slot;
-    metadata.update_state = STATE_IDLE;
-    Update_Metadata(&metadata);
-    jump_target = slot_addr;
 
     break;
   
@@ -231,6 +352,31 @@ int main(void)
     break;
   }
 
+
+  {
+    char buf[32];
+    uint8_t i;
+    uint32_t v = jump_target;
+    buf[0] = 'B'; buf[1] = 'L'; buf[2] = '_'; buf[3] = 'J'; buf[4] = '=';
+    for(i = 0U; i < 8U; i += 1U)
+    {
+        uint8_t nib = (uint8_t)((v >> (28 - i * 4)) & 0xFU);
+        buf[5 + i] = (char)((nib < 10U) ? ('0' + nib) : ('A' + nib - 10U));
+    }
+    buf[13] = ' ';
+    buf[14] = 's';
+    buf[15] = (char)('0' + (uint8_t)(metadata.update_state & 0x0FU));
+    buf[16] = ' ';
+    buf[17] = 'c';
+    buf[18] = (char)('0' + (uint8_t)(metadata.candidate_slot & 0x0FU));
+    buf[19] = ' ';
+    buf[20] = 'a';
+    buf[21] = (char)('0' + (uint8_t)(metadata.boot_attempts & 0x0FU));
+    buf[22] = '\r';
+    buf[23] = '\n';
+    HAL_UART_Transmit(&huart1, (uint8_t *)buf, 24U, HAL_MAX_DELAY);
+  }
+  HAL_Delay(20);
 
   JumpToApp(jump_target);
   /* USER CODE END 2 */

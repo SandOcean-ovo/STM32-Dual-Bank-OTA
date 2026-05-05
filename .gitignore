@@ -27,6 +27,8 @@ Objects/
 # VSCode (if used)
 .vscode/
 
+doc/
+
 # OS generated files
 .DS_Store
 .DS_Store?

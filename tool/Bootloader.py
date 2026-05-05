@@ -30,7 +30,7 @@ def stm32_crc32(bytes_data):
 
 count = 0
 
-ser = serial.Serial(port='COM9', baudrate=115200) # 实例化一个串口对象
+ser = serial.Serial(port='COM11', baudrate=115200) # 实例化一个串口对象
 
 with open('D:/STM32/Test/Bootloader/APP/MDK-ARM/APP_A.bin', 'rb') as f:
     file_data = f.read()
